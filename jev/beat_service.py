@@ -98,7 +98,13 @@ def _handle_cmd(msg):
                 osc_send('/beat/status', mode)
                 _ensure_file_analysis()
         elif msg.startswith('file '):
-            st['file_path'] = msg.split(' ', 1)[1].strip()
+            path = msg.split(' ', 1)[1].strip()
+            # TD reenvia modelo + ruta cada 15 s como keepalive (beat_cmd.watch).
+            # Misma ruta ya analizada o en analisis: no se toca nada. Antes esto
+            # re-analizaba la cancion entera cada 15 s (5-10 s de CPU cada vez).
+            if path == st.get('file_path') and (st.get('file_beats') or st.get('analysing')):
+                return
+            st['file_path'] = path
             st['file_beats'] = []
             st['next_beat_i'] = 0
             _ensure_file_analysis()
@@ -124,8 +130,10 @@ def _analyze_file(path, mode):
     try:
         t0 = time.time()
         if mode == 'beatthis-file':
-            from beat_this.inference import File2Beats
-            f2b = File2Beats(checkpoint_path='final0', dbn=False)
+            f2b = st.get('_f2b')
+            if f2b is None:  # el modelo se carga una vez, no en cada analisis
+                from beat_this.inference import File2Beats
+                f2b = st['_f2b'] = File2Beats(checkpoint_path='final0', dbn=False)
             beats, down = f2b(path)
             dset = set(np.round(down, 3))
             rows = [(float(b), 1 if round(float(b), 3) in dset else 2) for b in beats]

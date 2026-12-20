@@ -57,6 +57,7 @@ cd vj_gui && build_vj_exe.bat
 | `leds909/fx909/` | **Scene generator**: `programs.json` (18 scene defs + GLSL), `defgen.py`, `builder.py`, uniform binder, recovery scripts |
 | `leds909/wled_fx/` | WLED Fire 2012 port (first WLED experiment) |
 | `leds909/RECOVER_BUILD.py` | One-shot TD-side scene/infra restore after a rollback |
+| `leds909/essentia_js/` | **Browser-side genre/mood** (essentia.js + TF.js, runs in the VJ console — see its README) |
 | `vj_gui/index.html` | The CONSOLE web app (app itself — served by TD) |
 | `vj_gui/design/` | The three layout mockups that were evaluated |
 | `docs/HANDOFF.md` | **Living engineering log**: every quirk, decision, recovery procedure — read this first when anything breaks |

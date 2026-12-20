@@ -31,3 +31,7 @@ vj_gui/VJ_GUI.spec
 # TD crash artifacts
 *.dmp
 CrashAutoSave.*
+# pyinstaller build dirs (regenerated via build_vj_exe.bat)
+dist/
+build/
+*.spec

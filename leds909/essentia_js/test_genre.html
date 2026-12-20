@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Essentia.js genre/mood test — LEDs 909</title>
+<style>
+  body { background:#101016; color:#ccc; font:13px/1.4 Consolas, monospace; padding:16px; }
+  h1 { font-size:15px; color:#7fbf7f; }
+  button { background:#1c1c26; color:#cfc; border:1px solid #345; padding:8px 14px;
+           font:inherit; cursor:pointer; }
+  button:hover { background:#28303a; }
+  #state { color:#888; margin:8px 0; }
+  #out { white-space:pre; margin-top:12px; }
+  .g { color:#7fbf7f; } .b { color:#7fa8bf; font-size:15px; } .m { color:#bf9f7f; }
+  .err { color:#e77; }
+  input[type=file] { color:#aaa; }
+</style>
+</head>
+<body>
+<h1>essentia.js genre/mood — offline test page</h1>
+<p>Pick an audio file (or use mic) — the browser runs discogs-effnet locally,
+no TD, no Python. Same pipeline the console will use.</p>
+
+<button id="btn_file">Load audio file…</button> <input type="file" id="file" accept="audio/*" hidden>
+<button id="btn_mic">Use microphone</button>
+<div id="state">idle</div>
+<div id="out"></div>
+
+<script type="module">
+import { E909Genre } from './essentia_genre_mood.js';
+window.E909Genre = E909Genre;   // expose for console integration later
+
+const stateEl = document.getElementById('state');
+const outEl = document.getElementById('out');
+
+E909Genre.onUpdate = (info) => {
+  if (info.state) { stateEl.textContent = info.state + (info.error ? ' — ' + info.error : '');
+    if (info.state === 'error') stateEl.className = 'err'; }
+  if (info.genres) {
+    const lines = info.genres.map(g =>
+      '  ' + g.name.padEnd(38) + (g.score * 100).toFixed(1) + '%').join('\n');
+    outEl.innerHTML =
+      '<span class="b">bucket: ' + info.bucket + '</span>   ' +
+      '<span class="m">mood: ' + info.mood + '</span>\n' +
+      '<span class="g">' + lines + '</span>';
+  }
+};
+
+let ctx = null, src = null, audioEl = null;
+
+document.getElementById('btn_file').onclick = () => document.getElementById('file').click();
+document.getElementById('file').onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (audioEl) { audioEl.pause(); }
+  ctx = ctx || new AudioContext();
+  const buf = await f.arrayBuffer();
+  const audio = await ctx.decodeAudioData(buf);
+  // loop the buffer as a source so patches keep flowing
+  src = ctx.createBufferSource();
+  src.buffer = audio; src.loop = true;
+  E909Genre.start(src, ctx);
+  src.start();
+};
+document.getElementById('btn_mic').onclick = async () => {
+  ctx = ctx || new AudioContext();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  src = ctx.createMediaStreamSource(stream);
+  E909Genre.start(src, ctx);
+};
+</script>
+</body>
+</html>

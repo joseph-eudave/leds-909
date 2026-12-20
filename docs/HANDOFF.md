@@ -412,3 +412,33 @@ Working implementation (atlas routing):
 - Deleted obsolete one-day scripts RESTORE_TODAY.py and REMOVE_RAVE.py (their
   changes are saved in the .toe; the reusable restore is RECOVER_BUILD.py,
   and the layoutTOP tops-expression lesson is documented above).
+
+## essentia.js browser-side genre/mood (2026-12-20, prepared WITHOUT TD open)
+- New folder leds909/essentia_js/: browser-side genre inference (discogs-effnet,
+  same model as brain_service) running WASM + TF.js inside the console.
+  Validated END-TO-END in Node: WASM mel features (96 bands) -> TF.js model
+  (400 classes, ~1.2 s/predict CPU) -> correct top-5 labels.
+- Engine module: essentia_genre_mood.js (ESM). E909Genre.start(audioNode, ctx);
+  E909Genre.onUpdate({genres, bucket, mood}). Buckets match auto_vj genre
+  buckets (techno/house/trance/dnb/dubstep/downtempo/hiphop/reggae/rock/latin).
+- Mood v1 is a genre-based heuristic; jamendo moodtheme model would need
+  ONNX->TF.js conversion to run browser-side (later, optional).
+- Test page: leds909/essentia_js/test_genre.html (needs any http server over
+  the project root, or TD's webserver once wired).
+
+### TD wiring TODO (when TD is open next)
+1. Console (vj_gui/index.html): add
+   `import { E909Genre } from '/leds909/essentia_js/essentia_genre_mood.js'`
+   in a module script. Create an AudioContext, request mic (or route a
+   MediaStream of the show audio), connect -> E909Genre.start(src, ctx).
+2. In the 2 Hz ui_stream state broadcast (or a new cmd), forward E909Genre's
+   bucket/genre to TD: POST /api/td/server/exec {"script": ...} setting
+   auto_vj's genre var (same storage key brain_service used) so AUTO mode
+   + genre display work even when the Python sidecar is dead.
+3. Fallback logic in UI: prefer /jevbrain/* OSC values (brain_service);
+   if stale > 10 s, fall back to E909Genre's browser-side values and show
+   them in the master bar (fixes the genre "?" bug).
+4. webserver1 must serve the essentia_js folder — it already serves the
+   project root (check default document/custom routes if 404s appear).
+5. Optional: audio to the browser via a 6th WebRTC audio track from TD
+   (audioDeviceOut -> WebRTC DAT) instead of mic permission.

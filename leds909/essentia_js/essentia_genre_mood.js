@@ -1,25 +1,27 @@
 /**
- * essentia_genre_mood.js — browser-side genre/mood inference for the 909 VJ console.
+ * essentia_genre_mood.js — browser-side genre + mood inference for the 909 VJ console.
  *
- * Pipeline (all inside the browser, no Python sidecar needed):
- *   mic/loopback audio → AudioWorklet (essentia WASM mel-spectrogram, 512/256 @16 kHz)
- *     → 128×96 mel patches every ~1 s (patch hop 50%)
- *     → Worker (TF.js) → discogs-effnet genre activations (400 classes)
- *     → median smoothing → top genres → console UI / posted to TD
+ * Two independent pipelines, all inside the browser (no Python sidecar):
  *
- * Mood: predicted from the SAME discogs-effnet embeddings? No — jamendo mood
- * model needs its own effnet head; for v1 we derive a coarse mood tag from the
- * genre distribution (see moodFromGenres). Wiring for the jamendo mood model
- * is prepared (see MOOD_MODEL_URL) for when we convert it to TF.js.
+ *  GENRE (discogs-effnet):
+ *    audio → AudioWorklet (WASM mel 512/256 @16 kHz, 128×96 patches ~1/s)
+ *      → Worker (TF.js TensorflowMusiCNN) → 400 genre activations
+ *      → median-of-9 smoothing → top 5 + bucket (matches auto_vj buckets)
  *
- * Serving: all assets are served by TD's webserver from this folder
- * (leds909/essentia_js/) — no CDN, fully offline.
+ *  MOOD (dev-branch models, 2024):
+ *    same mel patches → msd-musicnn backbone → 200-d EMBEDDINGS
+ *      → 5 tiny heads (happy/sad/relaxed/aggressive/danceability)
+ *      → emomusic head → valence/arousal (1-9 scale)
+ *    mood tag = argmax head, renormalized; arousal/valence for scene intensity.
  *
- * Exposes window.E909Genre for the console:
- *   E909Genre.start(audioNode)   — connect a WebAudio node (or default mic)
- *   E909Genre.stop()
- *   E909Genre.onUpdate = fn(info) — info: {genres:[{name,score}], mood, bpmless}
- *   E909Genre.state               — 'idle' | 'loading' | 'running' | 'error'
+ * Serving: all assets served from this folder by TD's webserver (or any static
+ * server over the project root) — no CDN, fully offline.
+ *
+ * Exposes:
+ *   E909Genre.start(audioNode, ctx) / .stop()
+ *   E909Genre.onUpdate = fn(info) — info: {genres, bucket, mood, valence, arousal,
+ *                                        danceability, rawHeads}
+ *   E909Genre.state — 'idle' | 'loading' | 'running' | 'error'
  */
 
 // ---- paths relative to this file (TD webserver serves the whole project) ----
@@ -27,10 +29,21 @@ const BASE = new URL('.', import.meta.url);
 const P = (p) => new URL(p, BASE).href;
 const WASM_ES_URL     = P('./essentia-wasm.es.js');
 const MODEL_ES_URL    = P('./essentia.js-model.es.js');
-const MODEL_UMD_URL   = P('./essentia.js-model.umd.min.js');
+const MODEL_UMD_URL   = P('./essentia.js-model.umd.js');   // dev branch: has embeddings arg
 const TFJS_URL        = P('./vendor/tfjs.min.js');
 const GENRE_MODEL_URL = P('./models/discogs_effnet/model.json');
 const LABELS_URL      = P('./model_labels/discogs_labels.js');
+
+// Mood: one backbone + tiny heads (all msd-musicnn-1 family, embeddings=200)
+const MOOD_BACKBONE_URL = P('./models/msd-musicnn-1/model.json');
+const MOOD_HEADS = {
+  mood_happy:      { url: P('./models/mood_happy-msd-musicnn-1/model.json'),      pos: 0 },
+  mood_sad:        { url: P('./models/mood_sad-msd-musicnn-1/model.json'),          pos: 1 },
+  mood_relaxed:    { url: P('./models/mood_relaxed-msd-musicnn-1/model.json'),      pos: 1 },
+  mood_aggressive: { url: P('./models/mood_aggressive-msd-musicnn-1/model.json'),   pos: 0 },
+  danceability:    { url: P('./models/danceability-msd-musicnn-1/model.json'),     pos: 0 },
+};
+const EMOMUSIC_URL = P('./models/emomusic-msd-musicnn-1/model.json');
 
 // Coarse genre buckets used by AUTO mode (must match auto_vj buckets in TD).
 const GENRE_BUCKETS = {
@@ -137,31 +150,86 @@ registerProcessor('feature-extract-processor', FeatureExtractProcessor);
 `;
 
 // Inference worker (classic worker, importScripts): TF.js + essentia model UMD.
-// The UMD build sets self.EssentiaModel = { TensorflowMusiCNN, ... }.
+// The dev-branch UMD sets self.EssentiaModel and its predict() accepts
+// (features, zeroPadding, embeddings=true) to tap the musicnn penultimate layer.
+// We run BOTH: genre model (discogs-effnet) on mel patches, and mood
+// (msd-musicnn backbone embeddings -> 5 heads + emomusic) on the same patches.
 const WORKER_SRC = `
-let model = null;
+let genreModel = null;
+let moodBackbone = null;
+let moodHeads = {};      // name -> {model, pos}
+let emomusic = null;
+
+async function initAll(m) {
+  importScripts(m.tfjsURL);            // self.tf
+  importScripts(m.modelUMDURL);        // self.EssentiaModel (dev branch, embeddings patch)
+
+  genreModel = new self.EssentiaModel.TensorflowMusiCNN(self.tf, m.genreURL);
+  await genreModel.initialize();
+  self.postMessage({ type: 'status', msg: 'genre model ready' });
+
+  if (m.mood) {
+    moodBackbone = new self.EssentiaModel.TensorflowMusiCNN(self.tf, m.mood.backboneURL);
+    await moodBackbone.initialize();
+    for (const [name, cfg] of Object.entries(m.mood.heads)) {
+      const mm = await self.tf.loadGraphModel(cfg.url);
+      moodHeads[name] = { model: mm, pos: cfg.pos };
+    }
+    emomusic = await self.tf.loadGraphModel(m.mood.emomusicURL);
+    self.postMessage({ type: 'status', msg: 'mood models ready' });
+  }
+  self.postMessage({ type: 'ready' });
+}
+
+function avgRows(arr) {
+  const n = arr.length;
+  const s = arr.reduce((a, r) => [a[0] + r[0], a[1] + r[1]], [0, 0]);
+  return [s[0] / n, s[1] / n];
+}
+
 onmessage = async (e) => {
   const m = e.data;
   if (m.cmd === 'init') {
-    try {
-      importScripts(m.tfjsURL);            // self.tf
-      importScripts(m.modelUMDURL);        // self.EssentiaModel
-      model = new self.EssentiaModel.TensorflowMusiCNN(self.tf, m.modelURL);
-      await model.initialize();
-      self.postMessage({ type: 'ready' });
-    } catch (err) {
-      self.postMessage({ type: 'error', error: String(err) });
-    }
+    try { await initAll(m); }
+    catch (err) { self.postMessage({ type: 'error', error: String(err) }); }
   } else if (m.cmd === 'predict') {
-    if (!model) return;
+    if (!genreModel) return;
     try {
-      const preds = await model.predict(m.features);
-      self.postMessage({ type: 'predictions', predictions: preds[0] });
+      const f = m.features;
+      // genre (full patch, no padding needed if patch complete)
+      const preds = await genreModel.predict(f, true);
+      let genre = preds.length ? preds[0] : preds;
+
+      // mood: embeddings from the same patch (patchSize ok for backbone)
+      let mood = null;
+      if (moodBackbone) {
+        try {
+          const embs = await moodBackbone.predict(f, true, true);
+          const e0 = embs.length === 1 ? embs[0] : embs;  // [1][200] or [200]
+          const rows = Array.isArray(e0[0]) ? e0 : [e0];
+          const emb = rows.map(r => Array.from(r));
+          const inputTensor = self.tf.tensor2d(emb, [emb.length, 200]);
+          const emoTensor = self.tf.tensor3d(emb.map(x => [x]), [emb.length, 1, 200]);
+          const heads = {};
+          for (const [name, h] of Object.entries(moodHeads)) {
+            const o = h.model.execute(inputTensor).arraySync();
+            heads[name] = avgRows(o)[h.pos];
+          }
+          const eo = emomusic.execute(emoTensor).arraySync();
+          const [valence, arousal] = avgRows(eo);
+          inputTensor.dispose(); emoTensor.dispose();
+          mood = { heads, valence, arousal };
+        } catch (merr) {
+          self.postMessage({ type: 'status', msg: 'mood fail: ' + String(merr).slice(0,80) });
+        }
+      }
+      self.postMessage({ type: 'predictions', predictions: genre, mood });
     } catch (err) {
       self.postMessage({ type: 'error', error: String(err) });
     }
   } else if (m.cmd === 'shutdown') {
-    if (model) { try { model.dispose(); } catch (x) {} }
+    for (const mn of [genreModel, moodBackbone, ...Object.values(moodHeads).map(h => h.model), emomusic])
+      if (mn) { try { mn.dispose(); } catch (x) {} }
     self.postMessage({ type: 'shutdown' });
   }
 };
@@ -228,15 +296,20 @@ class GenreMoodEngine {
       this.audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
       await this.audioCtx.resume();
 
-      // worker: TF.js + model (UMD via importScripts)
+      // worker: TF.js + models (UMD via importScripts)
       this.worker = new Worker(this._workerScriptURL());
       this.worker.onmessage = (e) => this._onWorkerMsg(e.data);
       this.worker.postMessage({
         cmd: 'init',
         tfjsURL: TFJS_URL,
         modelUMDURL: MODEL_UMD_URL,
-        modelURL: GENRE_MODEL_URL,
-        modelClass: 'TensorflowMusiCNN',
+        genreURL: GENRE_MODEL_URL,
+        mood: {
+          backboneURL: MOOD_BACKBONE_URL,
+          heads: Object.fromEntries(
+            Object.entries(MOOD_HEADS).map(([n, c]) => [n, { url: c.url, pos: c.pos }])),
+          emomusicURL: EMOMUSIC_URL,
+        },
       });
 
       // worklet: features (module type — it ESM-imports the essentia WASM)
@@ -266,13 +339,15 @@ class GenreMoodEngine {
       this.worker.postMessage({ cmd: 'predict', features: zero });
     } else if (m.type === 'predictions') {
       const smooth = this.smoother.push(m.predictions);
-      this._emitGenres(smooth);
+      this._emit(smooth, m.mood);
+    } else if (m.type === 'status') {
+      console.info('[E909Genre]', m.msg);
     } else if (m.type === 'error') {
       this._setState('error', { error: m.error });
     }
   }
 
-  _emitGenres(activations) {
+  _emit(activations, moodResult) {
     if (!this.labels) return;
     const pairs = activations
       .map((score, i) => ({ name: this.labels[i] || ('class' + i), score }))
@@ -290,9 +365,27 @@ class GenreMoodEngine {
       bucketScores[bucket] = s;
     }
     const bucket = Object.entries(bucketScores).sort((a, b) => b[1] - a[1])[0][0];
-    const mood = moodFromGenres(top);
 
-    const info = { genres: top, bucket, mood, activations };
+    // mood: real heads if available, else genre heuristic
+    let mood = moodFromGenres(top);
+    let valence = null, arousal = null, danceability = null, rawHeads = null;
+    if (moodResult && moodResult.heads) {
+      rawHeads = moodResult.heads;
+      danceability = moodResult.heads.danceability ?? null;
+      valence = moodResult.valence ?? null;
+      arousal = moodResult.arousal ?? null;
+      const tagMap = {
+        mood_happy: 'happy', mood_sad: 'sad', mood_relaxed: 'relaxed',
+        mood_aggressive: 'aggressive',
+      };
+      const best = Object.entries(tagMap)
+        .map(([k, tag]) => ({ tag, score: moodResult.heads[k] || 0 }))
+        .sort((a, b) => b.score - a.score)[0];
+      if (best && best.score > 0.25) mood = best.tag;   // else keep heuristic
+    }
+
+    const info = { genres: top, bucket, mood, valence, arousal, danceability,
+                   rawHeads, activations };
     if (this.onUpdate) this.onUpdate(info);
   }
 

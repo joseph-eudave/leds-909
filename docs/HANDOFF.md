@@ -442,3 +442,19 @@ Working implementation (atlas routing):
    project root (check default document/custom routes if 404s appear).
 5. Optional: audio to the browser via a 6th WebRTC audio track from TD
    (audioDeviceOut -> WebRTC DAT) instead of mic permission.
+
+## essentia.js UPDATE (2026-12-22): real mood heads (dev branch)
+- Pulled the essentia.js dev branch (last real update 2024-06: moods-demo-v2).
+  Master/npm 0.1.3 is unchanged since 2021 — dev is where the new code lives.
+- Vendored: msd-musicnn-1 backbone (embeddings patch in essentia.js-model.umd.js:
+  predict(features, zeroPadding, embeddings=true) taps the penultimate layer)
+  + 5 mood heads + emomusic valence/arousal. All under leds909/essentia_js/models/.
+- essentia_genre_mood.js worker now runs BOTH genre (discogs-effnet) and mood
+  (backbone embeddings -> heads) on the same mel patches. onUpdate info gains:
+  valence, arousal (1-9), danceability, rawHeads. Mood tag = argmax head with
+  0.25 confidence floor, else genre heuristic fallback.
+- Validated e2e in Node: synthetic noise -> aggressive 0.96 / danceability 0.99 /
+  sad 0.001; embeddings 200-d from backbone.
+- Wiring plan unchanged (see essentia.js section above) — but the TD/console
+  integration can now forward valence/arousal too (useful for scene intensity
+  mapping, uArvel-style uniforms).

@@ -39,9 +39,16 @@ E909Genre.onUpdate = (info) => {
   if (info.genres) {
     const lines = info.genres.map(g =>
       '  ' + g.name.padEnd(38) + (g.score * 100).toFixed(1) + '%').join('\n');
+    let moodLine = '<span class="m">mood: ' + info.mood + '</span>';
+    if (info.valence !== null && info.valence !== undefined)
+      moodLine += '   <span class="b">valence ' + info.valence.toFixed(2) +
+                  '  arousal ' + info.arousal.toFixed(2) +
+                  '  dance ' + (info.danceability !== null ? (info.danceability * 100).toFixed(0) + '%' : '?') + '</span>';
+    if (info.rawHeads)
+      moodLine += '\n  <span class="m">heads: ' + Object.entries(info.rawHeads)
+        .map(([k, v]) => k.replace('mood_', '') + ' ' + (v * 100).toFixed(0) + '%').join('   ') + '</span>';
     outEl.innerHTML =
-      '<span class="b">bucket: ' + info.bucket + '</span>   ' +
-      '<span class="m">mood: ' + info.mood + '</span>\n' +
+      '<span class="b">bucket: ' + info.bucket + '</span>   ' + moodLine + '\n' +
       '<span class="g">' + lines + '</span>';
   }
 };
